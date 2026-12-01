@@ -1,0 +1,268 @@
+HOW THE SPIKING MEMORY MODEL WORKS
+===================================
+
+This file explains the learning part of the Luxdona memory engine: a small
+spiking neural network, 21 layers deep, that sits between "find memories that
+might be related" and "hand the best ones to the AI". Its job is to rerank
+recalled memories, and it keeps learning every time it's used.
+
+The code is in spiking_eprop.py (the network) and luxdona_bridge.py (how
+Luxdona feeds it and uses its answer).
+
+
+1. THE SHORT VERSION
+--------------------
+
+- When you ask Luxdona to recall something, it first finds candidate memories
+  the ordinary way, by meaning.
+- Each candidate is turned into a short list of numbers describing how well it
+  matches the question.
+- Those numbers are passed through 21 layers of spiking neurons, which output a
+  score.
+- The final ranking blends that score with the ordinary score, half and half.
+- Right after, the network compares its guess with a "teacher" score and
+  adjusts itself slightly. It learns online, one memory at a time, with no
+  separate training run.
+- Its learned state is saved to spiking-network.npz after each recall, so it
+  carries on learning across restarts.
+
+
+2. WHAT "SPIKING" MEANS HERE
+----------------------------
+
+Most neural networks pass smooth numbers from layer to layer. A spiking
+network works more like a brain: each neuron builds up a charge, and when the
+charge crosses a threshold the neuron fires a spike (a 1) and otherwise stays
+silent (a 0).
+
+Every neuron in the 21 layers is a "leaky integrate-and-fire" neuron:
+
+  - Integrate: each step, it adds up its weighted inputs into its charge
+    (called the membrane potential).
+  - Leak: the charge fades by 20% each step (decay 0.8), so old input slowly
+    loses its effect.
+  - Fire: if the charge reaches the threshold (0.5), the neuron spikes.
+  - Reset: after a spike, the threshold amount is subtracted from its charge.
+
+Because the charge carries over from one step to the next, the network has
+memory of its own. What it saw a moment ago changes how it reacts now.
+
+
+3. THE 21 LAYERS
+----------------
+
+The network is built from 7 identical blocks. Each block has 3 spiking
+layers, in this order:
+
+  Layer A  A recurrent spiking layer ("SSM-like"). One population of
+           leaky integrate-and-fire neurons whose charge carries over through
+           time, like a state-space model's hidden state.
+
+  Layer B  A spiking attention layer (grouped-query attention, or GQA).
+
+  Layer C  A second, independent spiking attention layer.
+
+7 blocks x 3 layers = 21 layers:
+
+  Block 1:  layer 1  (recurrent)   layer 2  (attention)   layer 3  (attention)
+  Block 2:  layer 4  (recurrent)   layer 5  (attention)   layer 6  (attention)
+  Block 3:  layer 7  (recurrent)   layer 8  (attention)   layer 9  (attention)
+  Block 4:  layer 10 (recurrent)   layer 11 (attention)   layer 12 (attention)
+  Block 5:  layer 13 (recurrent)   layer 14 (attention)   layer 15 (attention)
+  Block 6:  layer 16 (recurrent)   layer 17 (attention)   layer 18 (attention)
+  Block 7:  layer 19 (recurrent)   layer 20 (attention)   layer 21 (attention)
+
+Inside each attention layer there are four separate groups of spiking
+neurons:
+
+  Q (query)   what this moment is looking for
+  K (key)     a label for each moment, so it can be found later
+  V (value)   what each moment holds
+  O (output)  turns the attention result back into spikes
+
+The attention layer keeps the keys and values from the last 8 steps. Each new
+step's query spikes are compared with those stored keys, and the matching
+values are blended together. In plain terms, each attention layer looks back
+over the last few memories it scored and lets the most similar ones shape the
+current answer. "Grouped-query" means 4 query heads share 2 key/value heads,
+which saves memory without losing much.
+
+All told, the 21 layers contain 63 groups of spiking neurons:
+7 recurrent groups + 14 attention layers x 4 groups (Q, K, V, O).
+
+How each layer feeds the next: a layer doesn't replace the signal, it adds to
+it. Each layer's spikes are mixed in at 5%, with 95% of the signal passing
+straight through:
+
+    signal = 0.95 x signal + 0.05 x (this layer's spikes)
+
+This keeps information from getting lost on the way down a deep stack, the
+same idea as the "residual connections" in large language models.
+
+After layer 21, a final readout turns the signal into the network's score.
+
+
+4. WHAT GOES IN AND WHAT COMES OUT
+----------------------------------
+
+For each candidate memory, the network gets a short list of numbers (16 by
+default):
+
+  - 12 numbers that compare the question and the memory piece by piece. Both
+    are embedding vectors; they're multiplied together and cut into 12 chunks,
+    and each chunk is summed and squashed into the range -1 to 1.
+  - How similar the memory is to the question overall (0 to 1).
+  - How emotionally significant the memory is, scored by the same worthiness
+    detector the memory core uses (0 to 1).
+  - The ordinary search score the memory already had (0 to 1).
+  - A constant 1, which gives the network a fixed reference point.
+
+The network runs one step per candidate. Its output is averaged into one
+prediction, and the memory's final score is:
+
+    final score = 0.5 x ordinary score + 0.5 x network's prediction
+
+Candidates are then sorted by final score, and the top ones are returned.
+
+
+5. HOW IT LEARNS (E-PROP)
+-------------------------
+
+Big neural networks usually learn with "backpropagation", which needs a
+complete record of everything the network did so it can work backwards
+through it. That's expensive, and brains don't appear to work that way.
+
+This network uses an online approximation of e-prop ("eligibility
+propagation"), a learning rule designed for spiking networks. It needs no
+record of the past and no backward pass. Learning happens in three parts,
+often called a three-factor rule:
+
+  1. Eligibility traces (local memory at each connection).
+     Every connection keeps a small running note of how recently and how
+     strongly it helped its neuron move toward firing. The note fades over
+     time, roughly as fast as the neuron's charge leaks.
+
+  2. A surrogate slope (how close the neuron was to firing).
+     A spike is all-or-nothing, so there's no smooth slope to learn from. The
+     code substitutes a triangle-shaped stand-in: largest when the charge is
+     right at the threshold, zero when it's far away. Connections only get
+     credit when their neuron was close to the edge.
+
+  3. A learning signal (how wrong the answer was).
+     After each step, the network's output is compared with a target, giving
+     an error. That error is sent to every layer through fixed random
+     feedback connections, which are set once at the start and never trained.
+     Each neuron gets its own version of "you were too high" or "too low".
+
+Each connection then changes by:
+
+    change = - learning rate x learning signal x eligibility trace
+
+The learning rate is small (0.001), so each memory nudges the network only
+slightly.
+
+The attention layers use the same idea with one extra piece. Because keys and
+values are stored for 8 steps, the eligibility traces for K and V are stored
+with them. The attention step (softmax) has a known slope that can be worked
+out right there in the moment, so the code uses it directly. This is local
+math within one layer and one moment, not backpropagation through the whole
+network or through time.
+
+The final readout is an ordinary weighted sum, updated the simple way:
+nudge each weight in the direction that shrinks the error.
+
+
+6. WHERE THE TARGET COMES FROM
+------------------------------
+
+There's no human marking which memories were right, so the network learns
+from a teacher score built from two signals:
+
+    teacher = 0.8 x similarity to the question + 0.2 x emotional significance
+
+The network learns to predict that blend from its 16 inputs. Because its
+recurrent charge and attention caches carry over from one memory to the next
+and from one recall to the next, it can pick up patterns over time that a
+single similarity score can't see. The teacher score is a reasonable guess,
+not a verified judgment of relevance.
+
+The network learns at two moments:
+
+  - Every recall: each candidate memory is a learning step.
+  - In the background: Luxdona samples chunks from your reference-library
+    folder, finds the stored memories closest to each chunk, and lets the
+    network learn from those too. If there are no memories yet, the chunk
+    still teaches one step.
+
+
+7. HOW IT GROWS
+---------------
+
+The network starts small: 16 neurons wide, about 13,600 trainable weights
+plus about 5,400 fixed feedback weights.
+
+It watches its own error in windows of 128 steps. If the error stops
+improving by at least 1% for 3 windows in a row (and is still above a small
+floor), it widens itself by 8 neurons per layer:
+
+  - Every existing weight, charge and trace is copied into the wider network
+    in the same position, so what it already learned is kept.
+  - New neurons start fresh, and old neurons don't get new random input
+    connections.
+  - It then waits 512 steps before it can grow again.
+
+Growth is capped at 80 million parameters. It also checks free memory first
+and won't allocate more than 40% of what's available, so it can't crash your
+computer. If memory is tight, it waits and tries again later.
+
+
+8. SAVING AND SAFETY
+--------------------
+
+The whole network, including every neuron's charge, every trace, both
+attention caches in every block, and the growth counters, is saved to
+spiking-network.npz in the Luxdona data folder.
+
+Each save is written to a temporary file first, read back and compared value
+by value with the live network, and only then swapped in. A crash mid-save
+can't corrupt the checkpoint. Loading rejects files with the wrong shapes or
+invalid numbers.
+
+
+9. WHAT IS AND ISN'T SPIKING
+---------------------------
+
+Spiking:
+  - All 21 layers: the 7 recurrent layers and the 14 attention layers,
+    including every Q, K, V and O group inside them (63 spiking groups).
+
+Not spiking:
+  - Inside each attention layer, the step that compares a query with the
+    stored keys (softmax) works on the spike patterns with ordinary numbers.
+    Everything going into and out of that step is spikes.
+  - The final readout after layer 21 is an ordinary weighted sum.
+  - The rest of Luxdona: finding the candidate memories in the first place
+    (vector search plus its linking and "tunneling" steps), and the
+    background consolidation loop. That loop uses six small state-space
+    cells (E1, E2, R1, R2, R3, R4) that blend recent memories into new
+    linked vectors; they aren't spiking.
+  - The basic memory core (memory_core.py) doesn't use the spiking network
+    at all. It's only used by Luxdona.
+
+
+10. AT A GLANCE
+---------------
+
+  Layers                21 (7 blocks x [1 recurrent + 2 attention])
+  Neuron type           leaky integrate-and-fire (decay 0.8, threshold 0.5)
+  Spiking groups        63
+  Width                 16 to start, grows by 8 when learning stalls
+  Attention             4 query heads, 2 key/value heads, last 8 steps
+  Layer mixing          95% pass-through, 5% new spikes per layer
+  Learning rule         online e-prop with fixed random feedback
+  Learning rate         0.001
+  Teacher signal        0.8 similarity + 0.2 emotional significance
+  Final score           0.5 ordinary score + 0.5 network score
+  Size limit            80 million parameters, 40% of free memory
+  Learns during         every recall, and background document sampling
+  Saved to              spiking-network.npz, checked before every swap
