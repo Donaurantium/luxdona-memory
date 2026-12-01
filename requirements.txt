@@ -1,0 +1,15 @@
+# Everything the memory system uses, optional pieces included.
+# Install with:  pip install -r requirements.txt
+
+# Core
+numpy
+llama-cpp-python        # runs the local BGE embedding model
+
+# Fast vector search
+hnswlib                 # main vector index
+usearch                 # second vector index used by the memory core
+
+# Luxdona
+orjson                  # fast metadata reading and writing
+sentence-transformers   # Luxdona's fallback embedder (also installs PyTorch)
+httpx                   # talks to local model servers and API providers
